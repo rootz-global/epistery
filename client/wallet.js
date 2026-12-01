@@ -666,28 +666,50 @@ export class RivetWallet extends Wallet {
 
       request.onsuccess = () => {
         const db = request.result;
-        // Strict durability: the browser must fsync this write before the
-        // transaction completes. Default (relaxed) durability acknowledges the
-        // commit before it reaches disk, so an unclean shutdown (browser quit,
-        // sleep, power loss) silently rolls the master key back — leaving the
-        // wrapped private key with no key to unlock it. This key is the sovereign
-        // root; it does not get to be best-effort.
-        const transaction = db.transaction(["masterKeys"], "readwrite", { durability: "strict" });
-        const store = transaction.objectStore("masterKeys");
-
-        store.put({ keyId, masterKey });
-
-        // Resolve on COMMIT, not on the put succeeding. putRequest.onsuccess fires
-        // when the write is staged in the transaction; transaction.oncomplete
-        // fires only once it has durably committed. Reporting "stored" before
-        // commit is the born-orphaned bug (#30) — a rivet whose master key was
-        // never actually persisted.
-        transaction.oncomplete = () => { db.close(); resolve(); };
-        transaction.onerror = () => { db.close(); reject(transaction.error); };
-        transaction.onabort = () => {
+        let settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
           db.close();
-          reject(transaction.error || new Error("storeMasterKey: transaction aborted before commit"));
+          fn(value);
         };
+
+        try {
+          // Strict durability: the browser must fsync this write before the
+          // transaction completes. Default (relaxed) durability acknowledges the
+          // commit before it reaches disk, so an unclean shutdown (browser quit,
+          // sleep, power loss) silently rolls the master key back — leaving the
+          // wrapped private key with no key to unlock it. This key is the sovereign
+          // root; it does not get to be best-effort.
+          const transaction = db.transaction(["masterKeys"], "readwrite", { durability: "strict" });
+          const store = transaction.objectStore("masterKeys");
+
+          const putRequest = store.put({ keyId, masterKey });
+
+          // Resolve on COMMIT, not on the put succeeding. putRequest.onsuccess fires
+          // when the write is staged in the transaction; transaction.oncomplete
+          // fires only once it has durably committed. Reporting "stored" before
+          // commit is the born-orphaned bug (#30) — a rivet whose master key was
+          // never actually persisted.
+          transaction.oncomplete = () => finish(resolve);
+          transaction.onerror = (event) => {
+            const err =
+              transaction.error ||
+              putRequest.error ||
+              event?.target?.error ||
+              new Error("storeMasterKey: transaction error");
+            finish(reject, err);
+          };
+          transaction.onabort = () => {
+            const err =
+              transaction.error ||
+              putRequest.error ||
+              new Error("storeMasterKey: transaction aborted before commit");
+            finish(reject, err);
+          };
+        } catch (err) {
+          finish(reject, err);
+        }
       };
 
       request.onupgradeneeded = (event) => {
@@ -707,20 +729,49 @@ export class RivetWallet extends Wallet {
 
       request.onsuccess = () => {
         const db = request.result;
-        const transaction = db.transaction(["masterKeys"], "readonly");
-        const store = transaction.objectStore("masterKeys");
-
-        const getRequest = store.get(keyId);
-
-        getRequest.onsuccess = () => {
+        let settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
           db.close();
-          resolve(getRequest.result ? getRequest.result.masterKey : null);
+          fn(value);
         };
 
-        getRequest.onerror = () => {
-          db.close();
-          reject(getRequest.error);
-        };
+        try {
+          const transaction = db.transaction(["masterKeys"], "readonly");
+          const store = transaction.objectStore("masterKeys");
+
+          const getRequest = store.get(keyId);
+
+          getRequest.onsuccess = () => {
+            finish(resolve, getRequest.result ? getRequest.result.masterKey : null);
+          };
+
+          getRequest.onerror = () => {
+            finish(reject, getRequest.error || transaction.error);
+          };
+
+          transaction.onerror = (event) => {
+            finish(
+              reject,
+              transaction.error ||
+                getRequest.error ||
+                event?.target?.error ||
+                new Error("getMasterKey: transaction error"),
+            );
+          };
+
+          transaction.onabort = () => {
+            finish(
+              reject,
+              transaction.error ||
+                getRequest.error ||
+                new Error("getMasterKey: transaction aborted"),
+            );
+          };
+        } catch (err) {
+          finish(reject, err);
+        }
       };
 
       request.onupgradeneeded = (event) => {
