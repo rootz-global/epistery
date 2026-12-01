@@ -35,9 +35,9 @@ export class Utils {
         const config = new Config();
 
         // Load domain config
-        await config.setPath(key);
+        await config.setPath(domain);
 
-        const domainConfig = config.data.domain ? config.data : {domain: key};
+        const domainConfig = config.data.domain ? config.data : {domain: domain};
 
         // A domain that names no provider uses the root's (rootProvider — the
         // one rule for where that block lives). Read, not switched to: the
@@ -47,7 +47,7 @@ export class Utils {
         }
 
         if (!domainConfig.wallet) {
-          console.log(`No wallet found for domain: ${key}, creating new wallet...`);
+          console.log(`No wallet found for domain: ${domain}, creating new wallet...`);
 
           const wallet = ethers.Wallet.createRandom();
 
@@ -70,21 +70,21 @@ export class Utils {
           config.data = domainConfig;
           await config.save();
 
-          console.log(`[debug] Created new wallet for domain: ${key}`);
+          console.log(`[debug] Created new wallet for domain: ${domain}`);
           console.log(`[debug] Wallet address: ${wallet.address}`);
         }
 
         if (domainConfig.wallet) {
           // No provider is no chain: a domain is connected on its configured chain
           // or not at all, never silently on a default mainnet endpoint.
-          if (!domainConfig.provider) throw new Error(`domain "${key}" names no provider — set [provider] in its config or [default.provider] at the root`);
+          if (!domainConfig.provider) throw new Error(`domain "${domain}" names no provider — set [provider] in its config or [default.provider] at the root`);
           const chain = chainFor(domainConfig.provider);
           const serverWallet = withPeerCapability(
             ethers.Wallet.fromMnemonic(domainConfig.wallet.mnemonic).connect(chain.provider));
           this.walletCache.set(key, serverWallet);
           this.serverWallet = serverWallet;
 
-          console.log(`Server wallet initialized for domain: ${key}`);
+          console.log(`Server wallet initialized for domain: ${domain}`);
           console.log(`Wallet address: ${domainConfig.wallet.address}`);
           console.log(`Provider: ${domainConfig.provider?.name}`);
 

@@ -384,4 +384,39 @@ describe('Per-request domain isolation (Issue #26)', () => {
     expect(scopedA1.signer).toBe(Utils.GetServerWalletFor(DOMAIN_A));
     expect(scopedB1.signer).toBe(Utils.GetServerWalletFor(DOMAIN_B));
   });
+
+  it('preserves configured wallet and avoids creating duplicate directories when setDomain receives mixed-case domain', async () => {
+    const mixedDomain = 'Example.Com';
+    const mixedWallet = ethers.Wallet.createRandom();
+    const episteryDir = path.join(tmpHome, '.epistery');
+
+    // LocalConfig normalizes paths to lowercase on disk; seed the config as
+    // LocalConfig stores it and verify setDomain('Example.Com') reuses the
+    // existing wallet without minting a new one or creating an extra directory.
+    writeDomainConfig(episteryDir, {
+      domain: mixedDomain.toLowerCase(),
+      wallet: mixedWallet,
+      contractAddress: '0x3333333333333333333333333333333333333333',
+      chainId: 137,
+      providerName: 'Polygon Mainnet',
+      rpc: 'https://polygon-bor-rpc.publicnode.com',
+    });
+
+    const dirsBefore = fs.readdirSync(episteryDir).sort();
+    Utils.ClearWalletCache(mixedDomain);
+
+    const epistery = await Epistery.connect({});
+    await epistery.setDomain(mixedDomain);
+
+    expect(epistery.domainName).toBe(mixedDomain);
+    expect(epistery.domain?.wallet?.address).toBe(mixedWallet.address);
+    expect(epistery.signer?.address).toBe(mixedWallet.address);
+    expect(Utils.GetServerWalletFor(mixedDomain)?.address).toBe(mixedWallet.address);
+    expect(Utils.GetServerWalletFor(mixedDomain.toLowerCase())?.address).toBe(mixedWallet.address);
+
+    const dirsAfter = fs.readdirSync(episteryDir).sort();
+    expect(dirsAfter).toEqual(dirsBefore);
+
+    Utils.ClearWalletCache(mixedDomain);
+  });
 });
