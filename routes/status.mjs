@@ -19,7 +19,7 @@ export default function statusRoutes(epistery) {
   // Accept: json for chain/provider info. Epistery serves machine endpoints under
   // its .well-known path; it deliberately provides no HTML UI.
   router.get("/", (req, res) => {
-    res.json(epistery.buildStatus());
+    res.json((req.epistery || epistery).buildStatus());
   });
 
   // Client library files

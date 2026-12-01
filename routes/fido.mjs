@@ -1,4 +1,5 @@
 import express from "express";
+import { Config } from "../dist/utils/Config.js";
 
 /**
  * FIDO routes — store and retrieve encrypted (PRF-wrapped) rivet private keys.
@@ -59,13 +60,14 @@ export default function fidoRoutes(epistery) {
         return res.status(400).json({ error: "Invalid iv" });
       }
 
-      const domain = epistery.domainName;
+      const domain = (req.epistery || epistery).domainName;
       if (!domain) {
         return res.status(500).json({ error: "Domain not set" });
       }
 
-      await epistery.config.setPath(`/${domain}/fido`);
-      await epistery.config.writeFile(
+      const config = new Config();
+      await config.setPath(`/${domain}/fido`);
+      await config.writeFile(
         `${credentialId}.json`,
         JSON.stringify({
           credentialId,
@@ -92,16 +94,17 @@ export default function fidoRoutes(epistery) {
         return res.status(400).json({ error: "Invalid credentialId" });
       }
 
-      const domain = epistery.domainName;
+      const domain = (req.epistery || epistery).domainName;
       if (!domain) {
         return res.status(500).json({ error: "Domain not set" });
       }
 
-      await epistery.config.setPath(`/${domain}/fido`);
+      const config = new Config();
+      await config.setPath(`/${domain}/fido`);
 
       let buf;
       try {
-        buf = await epistery.config.readFile(`${credentialId}.json`);
+        buf = await config.readFile(`${credentialId}.json`);
       } catch (e) {
         return res.status(404).json({ error: "Blob not found" });
       }
