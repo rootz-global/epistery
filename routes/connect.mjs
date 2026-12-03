@@ -52,10 +52,11 @@ export default function connectRoutes(epistery) {
   // Key exchange endpoint - handles POST requests for key exchange
   router.post("/connect", async (req, res) => {
     try {
+      const ep = req.epistery || epistery;
       const data = req.body || {};
 
       // The domain's connected signer — the one wallet this host speaks as.
-      const signer = epistery.signer;
+      const signer = ep.signer;
       if (!signer) {
         return res.status(500).json({ error: "Server wallet not found" });
       }
@@ -65,7 +66,7 @@ export default function connectRoutes(epistery) {
       const host = req.hostname || req.headers.host?.split(":")[0] || "";
       const keyExchangeResponse = await Epistery.handleKeyExchange(data, signer, {
         audience: audienceFor(host),
-        claimNonce: (nonce, expiresAt) => epistery.claimNonce(nonce, expiresAt),
+        claimNonce: (nonce, expiresAt) => ep.claimNonce(nonce, expiresAt),
       });
 
       if (!keyExchangeResponse) {
@@ -86,7 +87,7 @@ export default function connectRoutes(epistery) {
       let verifiedContractAddress = null;
       if (data.contractAddress) {
         try {
-          const reader = await readerFor(epistery.domain?.provider?.chainId);
+          const reader = await readerFor(ep.domain?.provider?.chainId);
           const isAuth = await reader.isRivet(data.contractAddress, data.signerAddress, { fresh: true });
           if (!isAuth) {
             return res.status(401).json({
@@ -137,9 +138,9 @@ export default function connectRoutes(epistery) {
       };
       // Naming is a relay service (per-domain contract name + nicknames), not
       // epistery's concern — no name lookup here.
-      if (epistery.options.authentication) {
-        clientInfo.profile = await epistery.options.authentication.call(
-          epistery.options.authentication,
+      if (ep.options.authentication) {
+        clientInfo.profile = await ep.options.authentication.call(
+          ep.options.authentication,
           clientInfo,
         );
         clientInfo.authenticated = !!clientInfo.profile;
@@ -179,8 +180,8 @@ export default function connectRoutes(epistery) {
       });
 
       // Call onAuthenticated hook if provided
-      if (epistery.options.onAuthenticated && clientInfo.authenticated) {
-        await epistery.options.onAuthenticated(clientInfo, req, res);
+      if (ep.options.onAuthenticated && clientInfo.authenticated) {
+        await ep.options.onAuthenticated(clientInfo, req, res);
       }
 
       // The ORIGIN CERTIFICATE — the domain's countersignature on THIS device key.
@@ -195,18 +196,16 @@ export default function connectRoutes(epistery) {
       // keeps verifying exactly what it always did.
       //
       // The host comes from the REQUEST, and nothing is signed unless the loaded
-      // domain config is for that same host. `epistery.domain` is one shared
-      // instance mutated per request by the domain middleware, so a concurrent
-      // request for another hostname can leave the two out of step. A certificate
-      // naming the wrong domain would be a lie, which is worse than no
-      // certificate, so this fails closed and logs which condition stopped it.
+      // domain config is for that same host. On a pinned single-domain host a
+      // request carrying a different Host header fails closed rather than signing
+      // a certificate naming the wrong domain.
       let certificate = null;
-      const certHost = req.hostname || req.headers.host?.split(":")[0] || null;
+      const certHost = (req.hostname || req.headers.host?.split(":")[0] || "").toLowerCase() || null;
       if (!certHost) {
         console.warn("[connect] no host on the request — issuing no origin certificate");
-      } else if (epistery.domainName !== certHost) {
+      } else if (ep.domainName?.toLowerCase() !== certHost) {
         console.warn(
-          `[connect] domain config is "${epistery.domainName}" but this request is for "${certHost}" — issuing no origin certificate`,
+          `[connect] domain config is "${ep.domainName}" but this request is for "${certHost}" — issuing no origin certificate`,
         );
       } else {
         try {

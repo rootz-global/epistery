@@ -46,6 +46,7 @@ import {
   EMPTY_BODY_SHA256,
 } from "./client/bot-auth-message.mjs";
 import { SIGNED_MAX_AGE_MS, SIGNED_MAX_SKEW_MS } from "./client/key-exchange-message.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "crypto";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -343,9 +344,21 @@ export const WELL_KNOWN_PATH = "/.well-known/epistery";
 class EpisteryAttach {
   constructor(options = {}) {
     this.options = options;
-    this.domain = null;
-    this.domainName = null;
-    this.config = new Config();
+    this._domain = null;
+    this._domainName = null;
+    this._config = new Config();
+    this._rootPath = undefined;
+    // Per-domain scoped instances (hostname -> EpisteryAttach) and in-flight
+    // initialization promises so concurrent multi-domain requests never mutate
+    // shared state on the singleton.
+    this._domainCache = new Map();
+    this._domainInFlight = new Map();
+    // AsyncLocalStorage binds each HTTP request's domain-scoped instance to its
+    // async continuation when attached with { domains: 'request' }. Existing
+    // callers that read epistery.domainName / .domain / .signer / .config on
+    // app.locals.epistery transparently observe their own request's domain.
+    this._domainStorage = new AsyncLocalStorage();
+    this._parent = null;
   }
 
   static async connect(options) {
@@ -354,9 +367,104 @@ class EpisteryAttach {
     return attach;
   }
 
+  get domainName() {
+    const scoped = this._domainStorage.getStore();
+    return scoped ? scoped._domainName : this._domainName;
+  }
+
+  set domainName(value) {
+    const scoped = this._domainStorage.getStore();
+    if (scoped) {
+      scoped._domainName = value;
+    } else {
+      this._domainName = value;
+    }
+  }
+
+  get domain() {
+    const scoped = this._domainStorage.getStore();
+    return scoped ? scoped._domain : this._domain;
+  }
+
+  set domain(value) {
+    const scoped = this._domainStorage.getStore();
+    if (scoped) {
+      scoped._domain = value;
+    } else {
+      this._domain = value;
+    }
+  }
+
+  get config() {
+    const scoped = this._domainStorage.getStore();
+    return scoped ? scoped._config : this._config;
+  }
+
+  set config(value) {
+    const scoped = this._domainStorage.getStore();
+    if (scoped) {
+      scoped._config = value;
+    } else {
+      this._config = value;
+    }
+  }
+
+  get rootPath() {
+    if (this._rootPath !== undefined) return this._rootPath;
+    return this._parent ? this._parent.rootPath : undefined;
+  }
+
+  set rootPath(value) {
+    this._rootPath = value;
+  }
+
   async setDomain(domain) {
-    this.domainName = domain;
-    this.domain = await getDomainConfig(domain);
+    const domainConfig = await getDomainConfig(domain);
+    this._domainName = domain;
+    this._domain = domainConfig;
+  }
+
+  /**
+   * Return a domain-scoped EpisteryAttach instance cached per hostname, with
+   * its own domain config, Config instance, and cached server wallet. Does not
+   * mutate `this.domainName` or `this.domain` on the parent instance, so
+   * concurrent requests for different domains never race on shared state.
+   */
+  async forDomain(domain) {
+    if (this._parent) return this._parent.forDomain(domain);
+    const key = String(domain || "localhost").toLowerCase();
+    const cached = this._domainCache.get(key);
+    if (cached) return cached;
+
+    let pending = this._domainInFlight.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const domainConfig = await getDomainConfig(key);
+        const scoped = new EpisteryAttach(this.options);
+        scoped._parent = this;
+        scoped._domainName = key;
+        scoped._domain = domainConfig;
+        this._domainCache.set(key, scoped);
+        return scoped;
+      })().finally(() => {
+        this._domainInFlight.delete(key);
+      });
+      this._domainInFlight.set(key, pending);
+    }
+    return pending;
+  }
+
+  /**
+   * Invalidate cached domain-scoped instance(s) (e.g. after updating a domain's
+   * config on disk). Clears a single domain when provided, or all cached domains.
+   */
+  invalidateDomain(domain) {
+    const root = this._parent || this;
+    if (domain) {
+      root._domainCache.delete(String(domain).toLowerCase());
+    } else {
+      root._domainCache.clear();
+    }
   }
 
   /**
@@ -364,10 +472,12 @@ class EpisteryAttach {
    * Used by OAuthServer, MCPServer, and agents that need signing capability.
    */
   get signer() {
-    if (!this.domainName) return null;
-    // Synchronous read of the cache warmed by setDomain()→getDomainConfig()→
-    // InitServerWallet. Keeps `.signer` a sync getter despite the async config.
-    return Utils.GetServerWalletFor(this.domainName) || null;
+    const name = this.domainName;
+    if (!name) return null;
+    // Synchronous read of the cache warmed by setDomain()/forDomain()→
+    // getDomainConfig()→InitServerWallet. Keeps `.signer` a sync getter
+    // despite the async config.
+    return Utils.GetServerWalletFor(name) || null;
   }
 
   /**
@@ -422,18 +532,30 @@ class EpisteryAttach {
     // many identities from one process asks for the per-request switch
     // explicitly: attach(app, root, { domains: 'request' }).
     const perRequest = options.domains === "request";
-    app.use(async (req, res, next) => {
+    app.use((req, res, next) => {
       const ep = req.app.locals.epistery;
       if (perRequest) {
         // req.hostname respects Express trust-proxy and X-Forwarded-Host,
         // which is required for internal proxies (MCP loopback fetch).
         // Falls back to raw Host header for non-proxied requests.
-        const hostname = req.hostname || req.headers.host?.split(":")[0] || "localhost";
-        if (ep.domainName !== hostname) await ep.setDomain(hostname);
-      } else if (!ep.domainName) {
+        const hostname = (req.hostname || req.headers.host?.split(":")[0] || "localhost").toLowerCase();
+        ep.forDomain(hostname)
+          .then((scoped) => {
+            req.epistery = scoped;
+            // Bind the per-domain instance to this request's async execution
+            // context so both `req.epistery` and legacy callers reading
+            // `app.locals.epistery` (.domainName, .domain, .signer, .config,
+            // .buildStatus()) stay isolated across concurrent requests.
+            ep._domainStorage.run(scoped, () => next());
+          })
+          .catch(next);
+        return;
+      }
+      if (!ep.domainName) {
         res.status(503).json({ error: "epistery: this host has pinned no domain — the server calls epistery.setDomain(<its hostname>) after attach(), or attaches with { domains: 'request' } to serve one identity per hostname" });
         return;
       }
+      req.epistery = ep;
       next();
     });
 
@@ -472,7 +594,7 @@ class EpisteryAttach {
     // its root (the console) still answers here, and the answer says the root,
     // so a client (the CLI's key exchange) asks for it rather than assuming it.
     if (this.rootPath !== WELL_KNOWN_PATH) {
-      app.get([WELL_KNOWN_PATH, `${WELL_KNOWN_PATH}/`], (req, res) => res.json(this.buildStatus()));
+      app.get([WELL_KNOWN_PATH, `${WELL_KNOWN_PATH}/`], (req, res) => res.json((req.epistery || this).buildStatus()));
     }
   }
 
