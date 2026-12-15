@@ -22,6 +22,20 @@ export default async function globalSetup() {
     );
   }
 
+  // The chain: the developer's own, from epistery Config (~/.epistery/config.ini),
+  // read through core exactly as a service reads it — its default chain and that
+  // chain's server provider (our own node). Read BEFORE HOME is redirected below.
+  // Handed to the test processes through TEST_PROVIDER_*, which nothing else sets.
+  const core = await import('../index.mjs');
+  const chain = core.providerConfigFor(await core.defaultChain());
+  process.env.TEST_PROVIDER_NAME = String(chain.name);
+  process.env.TEST_PROVIDER_CHAIN_ID = String(chain.chainId);
+  process.env.TEST_PROVIDER_RPC = String(chain.rpc);
+  process.env.TEST_PROVIDER_CURRENCY_SYMBOL = String(chain.nativeCurrencySymbol);
+  process.env.TEST_PROVIDER_CURRENCY_NAME = String(chain.nativeCurrencyName);
+  process.env.TEST_PROVIDER_CURRENCY_DECIMALS = String(chain.nativeCurrencyDecimals);
+  console.log(`Chain from epistery Config: ${chain.name} (${chain.chainId}) via ${new URL(chain.rpc).host}`);
+
   // Now import fixtures after env is loaded
   const { TEST_WALLETS, TEST_PROVIDER } = await import('./fixtures/wallets');
 
@@ -84,9 +98,9 @@ nativeCurrencyDecimals=${TEST_PROVIDER.nativeCurrencyDecimals}
 `;
   fs.writeFileSync(path.join(localhostDir, 'config.ini'), localhostConfig);
 
-  console.log('Test config files: Generated from .test.env');
+  console.log('Test config files: chain from epistery Config, wallets from .test.env');
 
-  // 4. Verify testnet connectivity
+  // 4. Verify the chain answers, and is the chain Config named
   const provider = new ethers.providers.JsonRpcProvider(TEST_PROVIDER.rpc);
   try {
     const network = await provider.getNetwork();
@@ -96,19 +110,17 @@ nativeCurrencyDecimals=${TEST_PROVIDER.nativeCurrencyDecimals}
       throw new Error(`Chain ID mismatch: expected ${TEST_PROVIDER.chainId}, got ${network.chainId}`);
     }
   } catch (error) {
-    console.error('Failed to connect to testnet:', error);
-    throw new Error('Testnet connectivity required for tests. Ensure Polygon Amoy RPC is accessible.');
+    console.error('Failed to connect to the configured chain:', error);
+    throw new Error(`The chain in epistery Config (${TEST_PROVIDER.name}, ${new URL(TEST_PROVIDER.rpc).host}) did not answer.`);
   }
 
-  // 5. Check server wallet balance
+  // 5. Server wallet balance — informational; only tests that write the chain spend it
   const serverBalance = await provider.getBalance(TEST_WALLETS.server.address);
   const balanceInPol = ethers.utils.formatEther(serverBalance);
-  console.log(`Server wallet balance: ${balanceInPol} POL`);
+  console.log(`Server wallet balance: ${balanceInPol} ${TEST_PROVIDER.nativeCurrencySymbol}`);
 
   if (serverBalance.lt(ethers.utils.parseEther('0.01'))) {
-    console.warn('\nWARNING: Server wallet has low balance!');
-    console.warn(`Fund address ${TEST_WALLETS.server.address} with testnet POL`);
-    console.warn('Get testnet POL from: https://faucet.polygon.technology/\n');
+    console.warn(`\nWARNING: server wallet ${TEST_WALLETS.server.address} has a low balance on ${TEST_PROVIDER.name}; tests that write the chain will fail.\n`);
   }
 
   console.log('\n=== Setup Complete ===\n');

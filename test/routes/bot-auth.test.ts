@@ -98,19 +98,6 @@ describe('Bot authentication — the signature covers the request', () => {
     expect(res.body.authType).toBeNull();
   });
 
-  it('rejects a body swapped after signing', async () => {
-    const signed = JSON.stringify({ amount: 1 });
-    const sent = JSON.stringify({ amount: 1000000 });
-    const auth = await createBotAuthHeader(wallet, {
-      method: 'POST', uri: '/probe', aud: 'localhost', body: signed,
-    });
-
-    const res = await post('/probe')
-      .set('Authorization', auth).set('Content-Type', 'application/json')
-      .send(sent).expect(200);
-    expect(res.body.authType).toBeNull();
-  });
-
   it('rejects a stale envelope', async () => {
     const auth = await createBotAuthHeader(
       wallet,
@@ -133,13 +120,13 @@ describe('Bot authentication — the signature covers the request', () => {
 
   it('rejects an envelope whose bodyHash does not match its own signed bytes', async () => {
     // Signed with one digest, transported claiming another: the message the
-    // verifier rebuilds from the envelope no longer recovers the address.
+    // verifier rebuilds from the envelope no longer recovers the address. The
+    // signature covers the signer's claim about the payload.
     const payload = JSON.stringify({ ok: true });
-    const auth = await createBotAuthHeader(
-      wallet,
-      { method: 'POST', uri: '/probe', aud: 'localhost', body: payload },
-      { bodyHash: 'f'.repeat(64) }
-    );
+    const signed = await createBotAuthHeader(wallet, { method: 'POST', uri: '/probe', aud: 'localhost', body: payload });
+    const decoded = JSON.parse(Buffer.from(signed.substring(4), 'base64').toString('utf8'));
+    decoded.bodyHash = 'f'.repeat(64);
+    const auth = 'Bot ' + Buffer.from(JSON.stringify(decoded)).toString('base64');
     const res = await post('/probe')
       .set('Authorization', auth).set('Content-Type', 'application/json')
       .send(payload).expect(200);
@@ -189,5 +176,49 @@ describe('Bot authentication — the signature covers the request', () => {
 
     const res = await post('/probe').set('Authorization', forged).expect(200);
     expect(res.body.authType).toBeNull();
+  });
+});
+
+/**
+ * Identity in, everything else out. The signed message commits to a digest of the
+ * body, but establishing who is asking never reads the body: the host's own
+ * parser — mounted before attach() here — receives every byte untouched, and the
+ * address is assured from the header alone.
+ */
+describe('Bot authentication — the body is the host\'s', () => {
+  let testApp: TestApp;
+  let wallet: ethers.Wallet;
+
+  beforeAll(async () => {
+    testApp = await createTestApp();
+    wallet = getClient1Wallet();
+    testApp.app.post('/echo', (req: any, res) => {
+      res.json({ authType: req.episteryClient?.authType ?? null, body: req.body ?? null });
+    });
+  });
+
+  const post = (uri: string) => request(testApp.app).post(uri).set('Host', 'localhost');
+
+  it('assures the signer from the header; the host parser receives the body as sent', async () => {
+    const payload = JSON.stringify({ hello: 'world', n: 7 });
+    const auth = await createBotAuthHeader(wallet, { method: 'POST', uri: '/echo', aud: 'localhost', body: payload });
+    const res = await post('/echo')
+      .set('Authorization', auth).set('Content-Type', 'application/json')
+      .send(payload).expect(200);
+    expect(res.body.authType).toBe('bot');
+    expect(res.body.body).toEqual({ hello: 'world', n: 7 });
+  });
+
+  it('does not read the body to establish the address', async () => {
+    // The digest is part of what was signed; whether the bytes match it is the
+    // host's concern, not identity's.
+    const signed = JSON.stringify({ amount: 1 });
+    const sent = JSON.stringify({ amount: 2 });
+    const auth = await createBotAuthHeader(wallet, { method: 'POST', uri: '/echo', aud: 'localhost', body: signed });
+    const res = await post('/echo')
+      .set('Authorization', auth).set('Content-Type', 'application/json')
+      .send(sent).expect(200);
+    expect(res.body.authType).toBe('bot');
+    expect(res.body.body).toEqual({ amount: 2 });
   });
 });

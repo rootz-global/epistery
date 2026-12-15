@@ -45,13 +45,13 @@ export async function createTestApp(options?: {
   process.env.SERVER_DOMAIN = 'localhost';
 
   // Dynamic import to ensure environment is set first
-  const { Epistery, captureRawBody } = await import('../index.mjs');
+  const { Epistery } = await import('../index.mjs');
 
   const app = express();
-  // Bot signatures commit to a digest of the raw body, and express.json()
-  // consumes the stream. captureRawBody keeps the bytes so the verifier can
-  // reproduce what was signed. Hosts accepting bot-signed bodies must do this.
-  app.use(express.json({ verify: captureRawBody }));
+  // The host's own body parser, mounted before attach() as a host would. Epistery
+  // never reads a request body (identity in, everything else out), so the order
+  // of the host's parsers and attach() does not matter to identity.
+  app.use(express.json());
   app.use(cookieParser());
 
   // Initialize Epistery

@@ -51,7 +51,9 @@ downstream service **never** trusts a client-supplied identity header and
   covers the request it authorises — method, URI, audience host and a digest of
   the body, with a timestamp and single-use nonce — so it is a message signature,
   not a bearer token. The bytes are built by `client/bot-auth-message.mjs`, the
-  single definition shared by every signer and the verifier.
+  single definition shared by every signer and the verifier. Establishing the
+  address never reads the body: the signature covers the signer's digest of it,
+  and the payload itself stays the host's, untouched, whatever its parsers.
 - **Mints/loads wallets** for the browser (rivet / FIDO / web3) and server
   (per-domain).
 - **Binds a device to an IdentityContract** and verifies that binding on-chain.
@@ -283,7 +285,7 @@ resolves). Authorize against `identityAddress`.
 upgrades), `signer` (the domain's connected wallet — what every host-side
 signature uses; nothing rebuilds a key from the mnemonic), `buildStatus`, `routes`.
 
-Also exported: `verifyBotAuth`, `captureRawBody`, `sessionFromJar`, the nonce
+Also exported: `verifyBotAuth`, `sessionFromJar`, the nonce
 stores (`setBotNonceStore`, `createInProcessNonceStore`, `createMongoNonceStore`);
 `Config`, `auditTree`, `secureTree`; `CliWallet`; the chains (`chainFor`,
 `registerChain`, `configuredChains`, `defaultChainId`, `defaultChain`, `findChain`,
@@ -515,6 +517,16 @@ Where the code currently fails the contract above. Dated; remove as fixed.
   `Config` reads throw on failure rather than answering `{}`; the server-side
   funding and claiming routes (`/identity/prepare-add-rivet`, `/create`,
   `/auth/*`, `/domain/*`) are deleted.
+
+**Resolved (2026-12-15, identity no longer reads the payload)**
+
+- **Bot verification ate the body.** Since 2.3 the verifier re-hashed the request
+  body against the signed digest, so `attach()` captured and parsed every Bot
+  request's body ahead of the host's parsers, and every host parser downstream had
+  to step around it (`req._body` / `req.rawBody`). Identity in, everything else
+  out: `verifyBotAuth` now assures the address from the header alone — the
+  signature still covers the digest — and core touches no request body.
+  `captureRawBody` and the body capture are removed; no signer changes.
 
 **Outstanding**
 
