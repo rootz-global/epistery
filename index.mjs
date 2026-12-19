@@ -43,11 +43,9 @@ import {
   audienceFor,
   parseBotEnvelope,
   messageForEnvelope,
-  EMPTY_BODY_SHA256,
 } from "./client/bot-auth-message.mjs";
 import { SIGNED_MAX_AGE_MS, SIGNED_MAX_SKEW_MS } from "./client/key-exchange-message.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "crypto";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,42 +157,6 @@ export function createMongoNonceStore(collection, { ensureIndex = true } = {}) {
 }
 
 /**
- * Body parsers consume the request stream, so the exact bytes a signature
- * commits to (bot auth, storage writes) are gone by the time the auth
- * middleware runs. That raw body is epistery's OWN input, so epistery captures
- * it itself — see attach()/_installBotBodyCapture, which parses+captures the
- * body ONLY for requests carrying an `Authorization: Bot` header (non-bot
- * traffic is never touched). A host that mounts epistery does NOT have to
- * remember any express.json({ verify: captureRawBody }) incantation; if it
- * forgot, a bodied bot request would silently fail, and that obscure
- * requirement is exactly the foot-gun this ownership removes.
- *
- * This function stays exported for the one legitimate external case: a server
- * that verifies epistery-signed data WITHOUT installing epistery (e.g. a relay
- * doing its own storage-message check). There, and only there, the operator
- * wires the hook into their own parser by hand.
- */
-export function captureRawBody(req, _res, buf) {
-  if (buf && buf.length) req.rawBody = Buffer.from(buf);
-}
-
-/** Raw bytes for hashing, or null when the body was consumed unrecoverably. */
-function _botRawBody(req) {
-  if (req.rawBody !== undefined && req.rawBody !== null) {
-    return Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(String(req.rawBody), "utf8");
-  }
-  const b = req.body;
-  if (b === undefined || b === null) return Buffer.alloc(0);
-  if (Buffer.isBuffer(b)) return b;
-  if (typeof b === "string") return Buffer.from(b, "utf8");
-  // An object here means a parser ran without captureRawBody. Re-serialising it
-  // would not reproduce the signed bytes (key order, whitespace, unicode escapes),
-  // so we refuse rather than guess.
-  if (typeof b === "object" && Object.keys(b).length === 0) return Buffer.alloc(0);
-  return null;
-}
-
-/**
  * Verify an `Authorization: Bot` header against the request it claims to
  * authorise. The single implementation — both resolveClient() and the attach()
  * middleware call this, so there is exactly one place identity is decided.
@@ -203,8 +165,11 @@ function _botRawBody(req) {
  * with the same code path rather than re-deriving it — the README's rule that
  * no consumer may duplicate identity resolution applies to us first.
  *
- * `req` needs only: headers.authorization, method, originalUrl|url, hostname or
- * headers.host, and rawBody|body.
+ * `req` needs only: headers.authorization, method, originalUrl|url, and hostname
+ * or headers.host. The body is never read: identity in, everything else out. The
+ * signed message commits to a digest of the body (bot-auth-message line 5), so the
+ * signature covers the signer's claim about the payload; whether the bytes match it
+ * is not part of establishing who is asking, and the payload stays the host's.
  *
  * Returns the episteryClient shape, or null. Never throws.
  *
@@ -249,22 +214,6 @@ export async function verifyBotAuth(req, nowMs) {
     const uri = req.originalUrl || req.url || "";
     if (env.method !== method || env.uri !== uri) {
       console.warn("[epistery] Bot auth rejected: method/uri mismatch");
-      return null;
-    }
-
-    // Body commitment.
-    const raw = _botRawBody(req);
-    if (raw === null) {
-      console.warn(
-        "[epistery] Bot auth rejected: request body was parsed without captureRawBody, so the signed bytes cannot be reproduced. Mount express.json({ verify: captureRawBody }).",
-      );
-      return null;
-    }
-    const bodyHash = raw.length === 0
-      ? EMPTY_BODY_SHA256
-      : createHash("sha256").update(raw).digest("hex");
-    if (bodyHash !== env.bodyHash) {
-      console.warn("[epistery] Bot auth rejected: body digest mismatch");
       return null;
     }
 
@@ -515,14 +464,6 @@ class EpisteryAttach {
     this.rootPath = rootPath || WELL_KNOWN_PATH;
     app.locals.epistery = this;
 
-    // Capture the raw bytes a bot signature commits to — but ONLY for requests
-    // that actually present a Bot credential (the sole consumer of req.rawBody
-    // in epistery is verifyBotAuth). Every other request is left completely
-    // untouched: its body is not read here, so uploads, streams, proxies and
-    // the host's own parser (and the host's own size limit) all behave exactly
-    // as before. See _installBotBodyCapture.
-    this._installBotBodyCapture(app, options.bodyLimit || "100mb");
-
     // The domain. A host is ONE identity: the domain it pinned with setDomain
     // is the domain of every request — the shared state (wallet, config,
     // certificate) is not switched per request, where two concurrent requests
@@ -596,107 +537,6 @@ class EpisteryAttach {
     if (this.rootPath !== WELL_KNOWN_PATH) {
       app.get([WELL_KNOWN_PATH, `${WELL_KNOWN_PATH}/`], (req, res) => res.json((req.epistery || this).buildStatus()));
     }
-  }
-
-  /**
-   * Capture the raw request bytes bot-auth verification needs — and ONLY for
-   * requests that carry an `Authorization: Bot` header. A bot request is one
-   * epistery is going to read to authorise anyway, so parsing its body here is
-   * not "eating" anything the app wanted to stream. Every non-bot request falls
-   * straight through untouched: we never read its stream, so the host's own
-   * parser, size limit, uploads, proxies and streaming routes are unaffected.
-   *
-   * Mechanism: a single guard middleware, moved ahead of the host's parsers
-   * (just after Express's own query/init layers) so it precedes any parser the
-   * host mounted, regardless of when attach() ran or which Express major the
-   * host is on (v4 keeps app._router, v5 uses app.router — see _routerStack).
-   * For a bot request it invokes json/urlencoded parsers (content-type gated,
-   * a no-op on a non-matching type) carrying captureRawBody, and then marks the
-   * request `_body` so a host parser mounted anyway no-ops (body-parser 1.x
-   * skips once req._body is set) and a bot JSON body is parsed exactly once.
-   * The mark is set only when a parser actually read the stream, so a bot body
-   * this package left alone still reaches the host's own reader. Because only bot requests reach these
-   * parsers, `limit` (default 100mb, generous on purpose) governs bot bodies
-   * only — it never overrides the host's limit for ordinary traffic.
-   *
-   * Idempotent: guarded so repeated attach()/multi-domain setups install once.
-   */
-  _installBotBodyCapture(app, limit) {
-    if (app.locals._episteryBotBodyCapture) return;
-    app.locals._episteryBotBodyCapture = true;
-
-    const jsonParser = express.json({ limit, verify: captureRawBody });
-    const urlParser = express.urlencoded({ extended: true, limit, verify: captureRawBody });
-
-    const guard = (req, res, next) => {
-      const auth = req.headers?.authorization;
-      // Not a bot request → do not touch the body at all.
-      if (!auth || !auth.startsWith("Bot ")) return next();
-      // Bot request → capture raw bytes via the matching parser (each self-skips
-      // if the content-type does not match, leaving e.g. a multipart body alone).
-      jsonParser(req, res, (err) => {
-        if (err) return next(err);
-        urlParser(req, res, (err2) => {
-          if (err2) return next(err2);
-          // Leave the marker body-parser 1.x uses to know a body is already
-          // parsed. 2.x — which this package parses with — neither sets nor
-          // reads it, so without this a 1.x host (Express 4: console, scan)
-          // sees an unparsed request, re-reads a drained stream, and every
-          // bodied bot request dies as "stream is not readable" from raw-body.
-          //
-          // ONLY when the stream was actually consumed. The parsers above
-          // self-skip on a non-matching content-type, and a skipped parser
-          // leaves the stream unread (readableEnded false). Setting the marker
-          // then would make a host's own express.raw() skip too, and a bot
-          // octet-stream body would never be read by anyone — the exact
-          // behaviour #34 proved intact. `readableEnded` asks whether the body
-          // was read rather than re-deriving which content-types matched.
-          if (req.readableEnded) req._body = true;
-          next();
-        });
-      });
-    };
-
-    app.use(guard);
-
-    // Move the guard ahead of any body parser the host already mounted. If we
-    // can't reach the router stack, leave the guard where it is — it is still
-    // correct when attach() runs before the host's own parser.
-    const stack = this._routerStack(app);
-    if (!stack) {
-      console.warn(
-        "[epistery] could not reorder bot-body capture (unrecognised router). " +
-          "If a host body parser runs before epistery.attach(), a bodied bot request may be refused.",
-      );
-      return;
-    }
-
-    // The guard is the layer app.use() just appended.
-    const [layer] = stack.splice(stack.length - 1, 1);
-    // Insert it after Express's own leading layers — `query`/`expressInit` on
-    // Express 4, none on Express 5 — so it never runs before req/res are set up,
-    // but still precedes the host's body parser.
-    let at = 0;
-    while (at < stack.length && (stack[at].name === "query" || stack[at].name === "expressInit")) at++;
-    stack.splice(at, 0, layer);
-  }
-
-  /**
-   * The active router's middleware stack, or null if it cannot be reached.
-   * Express 4 keeps it on app._router and makes app.router a getter that THROWS
-   * ("'app.router' is deprecated!"); Express 5 removed app._router and exposes
-   * app.router. Resolve _router first so we never trip the v4 throw.
-   */
-  _routerStack(app) {
-    let router = app._router;
-    if (!router) {
-      try {
-        router = app.router;
-      } catch {
-        router = null;
-      }
-    }
-    return router && Array.isArray(router.stack) ? router.stack : null;
   }
 
   /**

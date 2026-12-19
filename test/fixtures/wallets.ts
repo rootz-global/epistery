@@ -3,9 +3,7 @@
  *
  * Wallet credentials are loaded from .test.env file.
  * See .test.env.example for the required format.
- *
- * IMPORTANT: Fund the server wallet with ~0.5 POL before running tests.
- * Faucet: https://faucet.polygon.technology/
+ * The chain comes from epistery Config, not from here (see TEST_PROVIDER below).
  */
 
 export interface WalletInfo {
@@ -63,11 +61,14 @@ export const TEST_WALLETS: {
 // the test chain works for the binding flow.
 export const TEST_CONTRACT_ADDRESS = process.env.TEST_CONTRACT_ADDRESS || '';
 
+// The chain the tests run against is the developer's own: test/setup.ts reads the
+// default chain from epistery Config (~/.epistery/config.ini — the same Config every
+// service uses) and hands it to the test processes. There is no fallback chain here.
 export const TEST_PROVIDER = {
-  get name() { return getEnvOrDefault('TEST_PROVIDER_NAME', 'Polygon Amoy Testnet'); },
-  get chainId() { return parseInt(getEnvOrDefault('TEST_PROVIDER_CHAIN_ID', '80002'), 10); },
-  get rpc() { return getEnvOrDefault('TEST_PROVIDER_RPC', 'https://rpc-amoy.polygon.technology'); },
-  get nativeCurrencySymbol() { return getEnvOrDefault('TEST_PROVIDER_CURRENCY_SYMBOL', 'POL'); },
-  get nativeCurrencyName() { return getEnvOrDefault('TEST_PROVIDER_CURRENCY_NAME', 'POL'); },
-  get nativeCurrencyDecimals() { return parseInt(getEnvOrDefault('TEST_PROVIDER_CURRENCY_DECIMALS', '18'), 10); }
+  get name() { return getEnvOrThrow('TEST_PROVIDER_NAME'); },
+  get chainId() { return parseInt(getEnvOrThrow('TEST_PROVIDER_CHAIN_ID'), 10); },
+  get rpc() { return getEnvOrThrow('TEST_PROVIDER_RPC'); },
+  get nativeCurrencySymbol() { return getEnvOrThrow('TEST_PROVIDER_CURRENCY_SYMBOL'); },
+  get nativeCurrencyName() { return getEnvOrThrow('TEST_PROVIDER_CURRENCY_NAME'); },
+  get nativeCurrencyDecimals() { return parseInt(getEnvOrThrow('TEST_PROVIDER_CURRENCY_DECIMALS'), 10); }
 };
