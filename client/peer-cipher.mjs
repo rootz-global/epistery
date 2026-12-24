@@ -74,15 +74,18 @@ export async function openWithShared(sharedBytes, ciphertextBytes, ivBytes, tagB
 
 // ---- wraps by capability -------------------------------------------------------
 //
-// A wallet is asked, never opened (EpisteryCore: capability over source). A rivet
-// exposes encryptForPeer/decryptFromPeer (its key stays in WebCrypto); a plain
-// ethers Wallet exposes privateKey; either wraps the same bytes.
+// A wallet is asked, never opened (EpisteryCore: capability over source). A browser
+// rivet exposes encryptForPeer/decryptFromPeer (its key stays in WebCrypto); a Node
+// rivet (CliWallet, the server wallet: PeerCapable) exposes computeSharedSecret and
+// keeps its key; a plain ethers Wallet exposes privateKey. All three wrap the same
+// bytes: the raw ECDH X coordinate, SHA-256, AES-256-GCM.
 
 /** Wrap a key K (0x-hex) to a peer's public key: { ciphertext, iv, tag } as 0x-hex. */
 export async function wrapKey(K, peerPublicKey, wallet, ethers = globalThis.ethers) {
   const keyBytes = fromHex(K);
   let r;
   if (typeof wallet?.encryptForPeer === 'function') r = await wallet.encryptForPeer(peerPublicKey, keyBytes, ethers);
+  else if (typeof wallet?.computeSharedSecret === 'function') r = await sealWithShared(await wallet.computeSharedSecret(peerPublicKey, ethers), keyBytes);
   else if (wallet?.privateKey) r = await sealWithShared(ecdhShared(wallet.privateKey, peerPublicKey, ethers), keyBytes);
   else throw new Error('peer-cipher: this wallet can neither encrypt for a peer nor expose a key');
   return { ciphertext: toHex(bytesOf(r.ciphertext)), iv: toHex(bytesOf(r.iv)), tag: toHex(bytesOf(r.tag)) };
@@ -93,6 +96,7 @@ export async function unwrapKey(wrap, wrapperPublicKey, wallet, ethers = globalT
   const ct = fromHex(wrap.ciphertext), iv = fromHex(wrap.iv), tag = fromHex(wrap.tag);
   let bytes;
   if (typeof wallet?.decryptFromPeer === 'function') bytes = await wallet.decryptFromPeer(wrapperPublicKey, ct, iv, tag, ethers);
+  else if (typeof wallet?.computeSharedSecret === 'function') bytes = await openWithShared(await wallet.computeSharedSecret(wrapperPublicKey, ethers), ct, iv, tag);
   else if (wallet?.privateKey) bytes = await openWithShared(ecdhShared(wallet.privateKey, wrapperPublicKey, ethers), ct, iv, tag);
   else throw new Error('peer-cipher: this wallet can neither decrypt from a peer nor expose a key');
   return toHex(bytesOf(bytes));

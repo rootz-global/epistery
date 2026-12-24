@@ -101,6 +101,26 @@ describe('peer-cipher — the one construction, frozen against the previous impl
     await expect(wrapKey(K, peer.publicKey, {}, ethers)).rejects.toThrow(/neither/);
   });
 
+  it('asks a Node rivet by capability: computeSharedSecret wraps the same bytes, and the key is never read', async () => {
+    // A CliWallet (and the server wallet) is PeerCapable: it computes the shared
+    // secret and has no privateKey to hand out. Same construction as privateKey,
+    // so it opens the frozen wrap and anything a plain wallet writes, and back.
+    const asked: string[] = [];
+    const nodeRivet = (w: ethers.Wallet) => ({
+      publicKey: w.publicKey, canPeerEncrypt: true,
+      computeSharedSecret: async (pub: string) => { asked.push(pub); return ethers.utils.arrayify(w._signingKey().computeSharedSecret(pub)); },
+    });
+    const peerNode = nodeRivet(peer);
+    expect('privateKey' in peerNode).toBe(false);
+    expect(await unwrapKey(V.wrap, V.wrap.wrapperPubKey, peerNode, ethers)).toBe(V.K);
+    const K = randomKey();
+    const w = await wrapKey(K, wrapper.publicKey, peerNode, ethers);
+    expect(await unwrapKey(w, peer.publicKey, wrapper, ethers)).toBe(K);
+    const w2 = await wrapKey(K, peer.publicKey, wrapper, ethers);
+    expect(await unwrapKey(w2, wrapper.publicKey, peerNode, ethers)).toBe(K);
+    expect(asked.length).toBe(3);
+  });
+
   it('a tampered record does not open', async () => {
     const b = await encryptText(V.K, 'hello');
     const bad = { ...b, ciphertext: b.ciphertext.slice(0, -2) + (b.ciphertext.endsWith('00') ? '01' : '00') };
