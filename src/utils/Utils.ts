@@ -37,7 +37,9 @@ export class Utils {
         // Load domain config
         await config.setPath(domain);
 
-        const domainConfig = config.data.domain ? config.data : {domain: domain};
+        // What the file holds is kept; only a missing `domain` is filled in, so a
+        // config without that line never loses the wallet it already carries.
+        const domainConfig = { ...config.data, domain: config.data.domain || domain };
 
         // A domain that names no provider uses the root's (rootProvider — the
         // one rule for where that block lives). Read, not switched to: the
