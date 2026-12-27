@@ -15,10 +15,10 @@ import { Config } from "../dist/utils/Config.js";
  *
  * Storage: under the domain config path /{domain}/fido/{credentialId}.json
  *
- * Auth model (v1): anonymous read/write. The blob is encrypted; the only
- * abuse vector is storage spam, which we limit by validating shape and
- * rejecting oversized payloads. Production deployments should gate writes
- * behind a host-side authorization check.
+ * Auth model (v1): anonymous read/write. The blob is encrypted; a stored blob
+ * is never replaced (409), so an anonymous write cannot overwrite the only copy
+ * of a key. Storage spam is limited by validating shape and rejecting oversized
+ * payloads.
  *
  * @param {Object} epistery - The EpisteryAttach instance
  * @returns {express.Router}
@@ -67,6 +67,19 @@ export default function fidoRoutes(epistery) {
 
       const config = new Config();
       await config.setPath(`/${domain}/fido`);
+      // A backup is never replaced. Writes are anonymous and this file may be the
+      // only copy of an identity's key, so an existing blob for this credential
+      // answers 409 unless it is the very same backup (a retried POST). Only a
+      // file that is truly absent (ENOENT) is written; a failed read is a 502.
+      let existing = null;
+      try { existing = JSON.parse((await config.readFile(`${credentialId}.json`)).toString("utf8")); }
+      catch (e) { if (e?.code !== "ENOENT") return res.status(502).json({ error: `could not check for an existing backup: ${e.message}` }); }
+      if (existing) {
+        if (existing.rivetAddress === rivetAddress && existing.ciphertext === ciphertext && existing.iv === iv) {
+          return res.json({ stored: true, credentialId, rivetAddress, already: true });
+        }
+        return res.status(409).json({ error: "a different backup is already stored for this passkey; it is never replaced" });
+      }
       await config.writeFile(
         `${credentialId}.json`,
         JSON.stringify({
@@ -102,11 +115,14 @@ export default function fidoRoutes(epistery) {
       const config = new Config();
       await config.setPath(`/${domain}/fido`);
 
+      // 404 only when the file is truly absent: the client mints a fresh rivet on
+      // "none", so a read that failed for any other reason must not say none.
       let buf;
       try {
         buf = await config.readFile(`${credentialId}.json`);
       } catch (e) {
-        return res.status(404).json({ error: "Blob not found" });
+        if (e?.code === "ENOENT") return res.status(404).json({ error: "Blob not found" });
+        return res.status(502).json({ error: `could not read the backup: ${e.message}` });
       }
 
       const blob = JSON.parse(buf.toString("utf8"));

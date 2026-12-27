@@ -994,17 +994,14 @@ export class FidoWallet extends Wallet {
     );
   }
 
+  // Where the server mounts epistery's routes — set by the witness from its own
+  // rootPath when it is constructed ("" when the app attaches at site root). This
+  // module cannot see Witness, so it is told; with no witness there is no base,
+  // and a guessed one sent backups to a path that 404'd, silently.
+  static rootPath = null;
   static _rootPath() {
-    // The server mounts epistery routes at attach()'s rootPath, and other client
-    // calls (witness /connect, /identity/*) address them off that SAME base —
-    // which is "" when the app attaches at site root (the console does
-    // Witness.connect({rootPath:'/'}), normalized to ""). Preserve "" (a valid
-    // base meaning site root); only fall back to ".." when Witness is unavailable.
-    // A prior `|| ".."` swallowed "" and sent blob requests to the wrong origin-
-    // relative path — the server-backup then 404'd silently ("blob is local-only").
-    const rp =
-      typeof Witness !== "undefined" ? Witness.instance?.rootPath : undefined;
-    return rp === undefined || rp === null ? ".." : rp;
+    if (FidoWallet.rootPath == null) throw new Error("FidoWallet: no root path — the witness sets it when it is constructed");
+    return FidoWallet.rootPath;
   }
 
   static async create(ethers, options = {}) {
@@ -1064,22 +1061,25 @@ export class FidoWallet extends Wallet {
 
     // Back up the encrypted blob to the epistery server so it survives
     // local storage purges (iOS ITP). The server holds ciphertext only.
+    // A passkey wallet whose blob never reached the server is the one a later
+    // recovery cannot find — so a backup that did not land fails the creation
+    // rather than leaving a wallet that only looks recoverable.
     if (!skipServerBackup) {
-      try {
-        await fetch(`${FidoWallet._rootPath()}/fido/blob`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            credentialId: wallet.credentialId,
-            rivetAddress: wallet.address,
-            publicKey: wallet.publicKey,
-            ciphertext: ciphertextHex,
-            iv: ivHex,
-            label: wallet.label,
-          }),
-        });
-      } catch (e) {
-        console.warn("FidoWallet: server backup failed, blob is local-only", e);
+      const res = await fetch(`${FidoWallet._rootPath()}/fido/blob`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          credentialId: wallet.credentialId,
+          rivetAddress: wallet.address,
+          publicKey: wallet.publicKey,
+          ciphertext: ciphertextHex,
+          iv: ivHex,
+          label: wallet.label,
+        }),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        throw new Error(`FidoWallet: the server did not keep this passkey's backup (${res.status}${detail ? `: ${detail.slice(0, 200)}` : ""})`);
       }
     }
 
@@ -1147,27 +1147,25 @@ export class FidoWallet extends Wallet {
   }
 
   // Fetch the stored blob from the epistery server (post-purge recovery).
-  // Returns the record ({ ciphertext, iv, rivetAddress, publicKey, label }) or
-  // null on failure. _decryptPrivateKey uses only ciphertext/iv; recover() also
-  // reads rivetAddress/label — the server returns the full record either way.
+  // Returns the record ({ ciphertext, iv, rivetAddress, publicKey, label }), or
+  // null ONLY when the server answers that it holds none (404). Any other failure
+  // throws: recover() mints a fresh rivet when there is no blob, and "could not
+  // read" taken as "none" once replaced an identity that was there.
   static async fetchBlob(credentialId) {
-    try {
-      const res = await fetch(
-        `${FidoWallet._rootPath()}/fido/blob/${encodeURIComponent(credentialId)}`,
-      );
-      if (!res.ok) return null;
-      const body = await res.json();
-      if (!body?.ciphertext || !body?.iv) return null;
-      return {
-        ciphertext: body.ciphertext,
-        iv: body.iv,
-        rivetAddress: body.rivetAddress || null,
-        publicKey: body.publicKey || null,
-        label: body.label || null,
-      };
-    } catch {
-      return null;
-    }
+    const res = await fetch(
+      `${FidoWallet._rootPath()}/fido/blob/${encodeURIComponent(credentialId)}`,
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`FidoWallet: could not read this passkey's backup (${res.status})`);
+    const body = await res.json();
+    if (!body?.ciphertext || !body?.iv) throw new Error("FidoWallet: the server returned a malformed passkey backup");
+    return {
+      ciphertext: body.ciphertext,
+      iv: body.iv,
+      rivetAddress: body.rivetAddress || null,
+      publicKey: body.publicKey || null,
+      label: body.label || null,
+    };
   }
 
   // Decrypts the rivet private key in memory, then caches it for the wallet's

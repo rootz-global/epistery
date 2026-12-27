@@ -10,7 +10,7 @@ import {
   Web3Wallet,
   RivetWallet,
   FidoWallet,
-} from "./wallet.js?v=12";
+} from "./wallet.js?v=13";
 import {
   tabId,
   armTab,
@@ -57,123 +57,6 @@ async function ensureEthers() {
   }
 }
 
-// --- Orphaned-rivet recovery -------------------------------------------------
-// A RivetWallet is split across two per-origin stores: the rivet record
-// (keyId + AES-encrypted private key) in localStorage["epistery"], and the
-// non-extractable AES master key that decrypts it in IndexedDB
-// (EpisteryRivets/masterKeys, keyed by keyId). Browsers evict IndexedDB far
-// more aggressively than localStorage, so the master key can vanish while the
-// rivet record survives. sign() then throws "Master key not found" on every
-// connect(), and connect() never self-heals because it only mints a fresh
-// rivet when there is NO wallet at all (see `if (!witness.wallet)` below).
-//
-// reset_master_key() is the manual recovery path: it finds rivet records whose
-// master key is missing and removes those records so the next page load mints
-// a fresh device key for this origin. It is intentionally NOT called from
-// connect() — advise affected users to run reset_master_key() in the console
-// until the impact of auto-healing is understood.
-//
-// Scope note: IndexedDB and localStorage are siloed per ORIGIN (scheme + host
-// + port), stricter than cookies. This only ever touches the current origin;
-// it cannot affect any other site. The cost is a NEW device address for THIS
-// origin — anything bound to the old address here (follows, previously-signed
-// messages) will not carry over.
-async function reset_master_key({ confirm = true } = {}) {
-  const raw = localStorage.getItem("epistery");
-  if (!raw) {
-    console.log(
-      "[reset_master_key] No epistery storage on this origin — nothing to reset. Reload to mint a fresh device key.",
-    );
-    return { removed: 0, healthy: 0 };
-  }
-
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch (e) {
-    console.warn(
-      "[reset_master_key] epistery storage is corrupt JSON; clearing it.",
-      e,
-    );
-    localStorage.removeItem("epistery");
-    setTimeout(() => location.reload(), 250);
-    return { removed: -1, healthy: 0 };
-  }
-
-  // Support both the legacy single-wallet shape and the multi-wallet shape.
-  const isMulti = Array.isArray(data.wallets);
-  const entries = isMulti
-    ? data.wallets
-    : data.wallet
-      ? [{ id: "legacy", wallet: data.wallet }]
-      : [];
-
-  const orphaned = [];
-  let healthy = 0;
-  for (const entry of entries) {
-    const wal = entry.wallet || entry;
-    if (!wal || wal.source !== "rivet") continue;
-    const masterKey = wal.keyId
-      ? await RivetWallet.getMasterKey(wal.keyId)
-      : null;
-    if (masterKey) {
-      healthy++;
-    } else {
-      orphaned.push({ id: entry.id, keyId: wal.keyId, address: wal.address });
-    }
-  }
-
-  if (orphaned.length === 0) {
-    console.log(
-      `[reset_master_key] No orphaned rivets found (${healthy} healthy). Nothing to do.`,
-    );
-    return { removed: 0, healthy };
-  }
-
-  console.log(
-    `[reset_master_key] Found ${orphaned.length} orphaned rivet(s) — master key missing from IndexedDB:`,
-    orphaned,
-  );
-
-  if (confirm && typeof window?.confirm === "function") {
-    const ok = window.confirm(
-      `Epistery: ${orphaned.length} device key(s) on ${location.host} can't be unlocked — ` +
-        `the browser evicted their master key. Reset will mint a NEW device address for this site only. Continue?`,
-    );
-    if (!ok) {
-      console.log("[reset_master_key] Cancelled — no changes made.");
-      return { removed: 0, healthy, cancelled: true };
-    }
-  }
-
-  if (isMulti) {
-    const orphanIds = new Set(orphaned.map((o) => o.id));
-    data.wallets = data.wallets.filter((w) => !orphanIds.has(w.id));
-    if (orphanIds.has(data.defaultWalletId)) {
-      data.defaultWalletId = data.wallets[0]?.id || null;
-    }
-    // This tab's pin outranks the device default on the next load, so an
-    // orphaned pin would undo the whole recovery. Drop it and let the tab fall
-    // back to the default we just repointed.
-    if (orphanIds.has(activeWalletId())) unpinWallet();
-    localStorage.setItem("epistery", JSON.stringify(data));
-  } else {
-    // Legacy shape: the single wallet is the orphan.
-    localStorage.removeItem("epistery");
-    unpinWallet();
-  }
-
-  console.log(
-    `[reset_master_key] Removed ${orphaned.length} orphaned rivet(s) (${healthy} healthy kept). Reloading to mint a fresh device key…`,
-  );
-  setTimeout(() => location.reload(), 250);
-  return { removed: orphaned.length, healthy };
-}
-
-if (typeof window !== "undefined") {
-  window.reset_master_key = reset_master_key;
-}
-
 export default class Witness {
   constructor(rootPath) {
     if (Witness.instance) return Witness.instance;
@@ -182,6 +65,9 @@ export default class Witness {
     this.server = null;
     // Normalize rootPath - remove trailing slash, default to '..'
     this.rootPath = (rootPath || "..").replace(/\/$/, "");
+    // The passkey wallet's server backup lives under the same mount; it cannot
+    // see this class, so the witness tells it where.
+    FidoWallet.rootPath = this.rootPath;
     return this;
   }
 
@@ -262,8 +148,13 @@ export default class Witness {
         server: parsed.server || null,
       };
     } catch (error) {
-      console.error("Failed to parse epistery data:", error);
-      return { wallets: [], defaultWalletId: null, server: null };
+      // Present but unreadable is not empty. Every writer (save, setDefaultWallet,
+      // removeWallet, add/recover) reads through here, and an empty answer would
+      // let the next write replace the stored keys with one. Fail instead.
+      throw Object.assign(
+        new Error(`epistery storage on this origin is not readable (${error.message}); refusing to overwrite it`),
+        { code: "STORAGE_UNREADABLE", cause: error },
+      );
     }
   }
 
@@ -272,37 +163,14 @@ export default class Witness {
 
     this.server = storageData.server;
 
-    // Purge legacy/unsupported wallets. Only the three rivet types (web3,
-    // browser "rivet", fido) may engage an epistery site. The pre-2.0 plaintext
-    // "local" browser wallet is NOT a rivet; scrub it from storage so no exposed
-    // private key is left behind (hygiene — the security is the rivet, not
-    // hiding this). A single legacy entry must never abort the load of the rest.
-    const RIVET_SOURCES = new Set(["web3", "rivet", "fido"]);
-    const before = storageData.wallets.length;
-    storageData.wallets = storageData.wallets.filter((w) =>
-      RIVET_SOURCES.has((w.wallet || w)?.source),
-    );
-    const purged = before - storageData.wallets.length;
-    if (
-      purged > 0 &&
-      !storageData.wallets.some((w) => w.id === storageData.defaultWalletId)
-    ) {
-      storageData.defaultWalletId = storageData.wallets[0]?.id || null;
-    }
-
-    // Persist when we migrated the old single-wallet format OR purged a legacy
-    // wallet — either way the on-disk shape must reflect what we just normalized.
+    // An entry of a source this build cannot load (Wallet.fromJSON returns null)
+    // is left in storage untouched, never deleted: it may be a key a newer client
+    // wrote, and save() re-reads storage and changes only the wallet it saves.
+    // Persist only the old single-wallet shape once it has been migrated.
     const currentData = localStorage.getItem("epistery");
     if (currentData) {
       const parsed = JSON.parse(currentData);
-      const migrated =
-        parsed.wallet && !parsed.wallets && storageData.wallets.length > 0;
-      if (migrated || purged > 0) {
-        if (purged > 0) {
-          console.warn(
-            `[epistery] Purged ${purged} legacy non-rivet wallet(s) from storage.`,
-          );
-        }
+      if (parsed.wallet && !parsed.wallets && storageData.wallets.length > 0) {
         localStorage.setItem("epistery", JSON.stringify(storageData));
       }
     }

@@ -81,7 +81,11 @@ export class LocalConfig implements ConfigStore {
 
   constructor(rootName: string = 'epistery') {
     this.rootName = rootName;
-    this.homeDir = (process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME) || '';
+    // No home is a misconfiguration, not a place: '' would resolve ~/.epistery
+    // against the working directory, where every domain then mints a new wallet.
+    const home = process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME;
+    if (!home) throw new Error(`Config: ${process.platform === 'win32' ? 'USERPROFILE' : 'HOME'} is not set — refusing to resolve ~/.${rootName} against the working directory`);
+    this.homeDir = home;
     this.configDir = join(this.homeDir, '.' + this.rootName);
 
     this.currentDir = this.configDir;
@@ -314,6 +318,8 @@ export class RemoteConfig implements ConfigStore {
 
   public async readFile(filename: string): Promise<Buffer> {
     const res = await this.authedFetch(`/file${this.filePrefix()}/${filename}`);
+    // Absent reads as LocalConfig's absent does (ENOENT); any other failure is a failure.
+    if (res.status === 404) throw Object.assign(new Error(`authority file not found: ${filename}`), { code: 'ENOENT' });
     if (!res.ok) throw new Error(`authority file read failed: ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   }
