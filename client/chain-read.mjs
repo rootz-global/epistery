@@ -30,11 +30,12 @@
 //
 // The rules are the relay's storage-auth rules (the relay still implements them
 // separately), so a member and the relay reach the same verdict from the same chain:
-//   rivet : isAuthorized(addr) on the contract, or — an identity admitted as a
-//           signer vouching for its own rivet — any contract in getRivets() whose
-//           isAuthorized(addr) is true
-//   role  : roleOf(section, addr); an identity that vouches for addr lends it its
-//           own role (the credential's `identity`)
+//   rivet : isAuthorized(addr) on the contract — the contract's own list. A
+//           contract's signers are its own rivets; signing for it never hops
+//           into another contract's list.
+//   role  : roleOf(section, addr); an identity that lists addr lends it its own
+//           role (the credential's `identity`). This is how one identity joins
+//           another's sessions: as a member, never as a signer.
 
 // A revert is an answer of nothing, however the node reports it. A node that
 // reports a revert as a JSON-RPC error reaches ethers as a CALL_EXCEPTION with
@@ -239,15 +240,9 @@ export function chainReader({ rpcs, quorum = null, chainId, ethers = globalThis.
     return ethers.BigNumber.from(out == null ? 0 : out);
   }
 
+  // Is `addr` a rivet of `contract` — one the contract itself lists? One read.
   async function isRivet(contract, addr, { fresh = false } = {}) {
-    return cached(`rivet|${lc(contract)}|${lc(addr)}`, async () => {
-      if (await read(contract, "isAuthorized", [addr])) return true;
-      for (const entry of (await read(contract, "getRivets", [])) || []) {
-        if (lc(entry) === lc(contract)) continue;
-        if (await read(entry, "isAuthorized", [addr])) return true;
-      }
-      return false;
-    }, fresh);
+    return cached(`rivet|${lc(contract)}|${lc(addr)}`, async () => !!(await read(contract, "isAuthorized", [addr])), fresh);
   }
 
   async function roleOf(contract, section, addr, { fresh = false } = {}) {

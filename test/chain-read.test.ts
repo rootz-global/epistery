@@ -27,6 +27,7 @@ const iface = new ethers.utils.Interface([
   'function getSectionNames() view returns (string[])',
 ]);
 let sectionNames = ['recipes', '_profile'];
+let rivetList = (): string[] => [RIVET];   // what CONTRACT's getRivets() answers
 
 // mode: 'ok' answers; 'lie' says everyone is a rivet; 'hang' never answers; 'down' HTTP 503; 'forbidden' HTTP 403 (the Infura settings shape);
 // 'stale' answers everything correctly from a head sealed hours ago (a node whose chain has stopped);
@@ -58,7 +59,7 @@ function fakeNode(mode: () => string) {
       if (to.toLowerCase() !== CONTRACT.toLowerCase()) return reply('0x');   // an EOA: no code, no data
       const tx = iface.parseTransaction({ data });
       if (tx.name === 'isAuthorized') return reply(iface.encodeFunctionResult('isAuthorized', [m === 'lie' || a(tx.args[0]) === a(RIVET)]));
-      if (tx.name === 'getRivets') return reply(m === 'revert-as-result' ? '0x4e487b710000000000000000000000000000000000000000000000000000000000000032' : iface.encodeFunctionResult('getRivets', [[RIVET]]));
+      if (tx.name === 'getRivets') return reply(m === 'revert-as-result' ? '0x4e487b710000000000000000000000000000000000000000000000000000000000000032' : iface.encodeFunctionResult('getRivets', [rivetList()]));
       if (tx.name === 'getSectionNames') return reply(iface.encodeFunctionResult('getSectionNames', [sectionNames]));
       const who = a(tx.args[1]);
       const role = tx.args[0] !== SESSION ? 0 : who === a(WRITER) ? 2 : who === a(ADMIN) ? 3 : who === a(IDENTITY) ? 3 : 0;
@@ -89,6 +90,17 @@ describe('chainReader — k-of-n, like a multisig', () => {
     expect(await r.isRivet(CONTRACT, RIVET)).toBe(true);
     expect(await r.mayCommit(CONTRACT, SESSION, WRITER)).toBe(true);
     expect(await r.mayCommit(CONTRACT, SESSION, STRANGER)).toBe(false);
+  });
+
+  it('a rivet is one the contract itself lists — an identity it lists does not make that identity\'s rivets its own', async () => {
+    set('ok');
+    rivetList = () => [RIVET, IDENTITY];   // CONTRACT lists IDENTITY, which lists STRANGER
+    try {
+      const r = reader(1);
+      expect(await r.isRivet(CONTRACT, STRANGER)).toBe(false);
+      expect(await r.mayCommit(CONTRACT, SESSION, STRANGER)).toBe(false);      // not a steward, and no grant of its own
+      expect(await r.sectionRole(CONTRACT, SESSION, STRANGER, IDENTITY)).toBe(3); // as IDENTITY's member, it carries IDENTITY's role
+    } finally { rivetList = () => [RIVET]; }
   });
 
   it('an EOA among the contract rivets is an answer ("no"), not a read failure', async () => {
