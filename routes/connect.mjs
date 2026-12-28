@@ -81,9 +81,9 @@ export default function connectRoutes(epistery) {
       // meant. The chain is truth; we ask it directly.
       //
       // The IdentityContract is read on the host's chain (the domain's
-      // configured chain), through the attestation reader; `isRivet` is the
-      // one vouching hop — a rivet of the contract, or of an identity the
-      // contract admits as a signer.
+      // configured chain), through the attestation reader; `isRivet` asks the
+      // contract's own list. A device acts for the identities that list it;
+      // another identity's sessions it reaches as that identity's member.
       let verifiedContractAddress = null;
       if (data.contractAddress) {
         try {
